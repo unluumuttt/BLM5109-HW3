@@ -1,0 +1,20 @@
+# Değerlendirme ve eğitim (Colab, GPU)
+torch
+transformers
+accelerate
+peft
+datasets
+pillow
+# vllm  -> nightly kurulum için README'ye bakın
+
+# Topluluk ve analiz (CPU)
+numpy
+pandas
+scipy
+scikit-learn
+xgboost
+matplotlib
+openpyxl
+
+# Öğretmen betikleri
+openai

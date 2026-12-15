@@ -1,0 +1,494 @@
+% =====================================================================
+% Kolektif Öğrenme 2026/1 – Ödev 3: TYT Ensembles
+% IEEE konferans biçimi (IEEEtran). Overleaf: Compiler = pdfLaTeX.
+% Grafikler: figures/*.pdf  (yeniden üretmek için figures/grafikler.py)
+% =====================================================================
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english,turkish,shorthands=off]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,babel}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% shorthands=off: babel-turkish '=' kısaltması tikz/graphicx ile çakışmasın
+
+\newcommand{\iz}{iz}          % trace
+\newcommand{\dpo}{DPO}
+\newcommand{\xgb}{XGB-B}
+
+\begin{document}
+\renewcommand{\IEEEkeywordsname}{Anahtar Kelimeler}
+
+\title{TYT Ensembles: Qwen3.5-4B'nin SFT, DPO ve\\Yörünge Tabanlı Toplulukla İyileştirilmesi}
+
+\author{\IEEEauthorblockA{Bilgisayar Mühendisliği Bölümü, Yıldız Teknik Üniversitesi\\
+Kolektif Öğrenme 2026/1 -- Ödev 3}}
+
+\maketitle
+
+% ---------------------------------------------------------------------
+\begin{abstract}
+Qwen3.5-4B modelinin 2025--2026 TYT sorularındaki doğruluğu tek örnekte \%63,0 olarak elde edildi. Ardından eğitim ve topluluk (ensemble) ile bu değeri \%80,4'e çıkarıldı. Burada elde edilen kazıncın 6,9 eğitimden, 10,5 ise topluluktan elde edildi. Eğitim aşamasında 1624 soruluk bir kümede önce bir öğretmen kısa ve ingilizce düşünme izleriye LoRA tabanlı denetimli SFT, ardından modelin kendi örneklerinden kurulan 445 doğru--yanlış çiftiyle on-policy (kendi ürettiği yanıtlar üzerinden) DPO'dan oluşmaktadır. Base, SFT ve DPO modellerinin soru başına her bir 4 toplamda 12 izini, her izin doğru olma olasılığını token düzeyindeki akıl yürütme aşamasında var olan olasılık yörüngesinden tahmin eden bir XGBoost ile ağırlıklı olarak topluluk oylamakta ve oluşmaktadır. Topluluk en iyi tek üyenin çoğunluk oyundan 8,0 puan daha iyi sonuçlar üretmektedir. Bu çalışmada ana bulgu x modelin asıl sorunun bilgiden ziyade düşünme bütçesinden olmasıdır. Bütçe içinde düşünmesini bitiren izler (\%18) \%96,8 doğru, kesilenler (\%82) \%57,3. Bu fark kısmen seçim etkisidir: model kolay sorularda düşünmesini bitirebiliyor. Bu yüzden 'tamamlandı mı' bilgisi, bir izin güvenilirliği için güçlü bir sinyal oluşturmakta.
+\end{abstract}
+
+
+\begin{IEEEkeywords}
+büyük dil modelleri, topluluk öğrenmesi, self-consistency, DPO, bilgi damıtma, XGBoost, TYT
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------------
+\section{Giriş}
+
+Bu çalışmada Qwen/Qwen3.5-4B modelinin 2025 ve 2026 TYT sorularındaki performansını artırmak hedeflenmektedir. Performans artışı eğitim ile artırmak ve çözümün bir aşamasında topluluk yöntemi kullanılmaktadır. 
+
+Çalışmada iki kaldıraç birlikte kullanılmıştır:
+\begin{enumerate}
+  \item \textbf{Modeli iyileştirmek:} Öğretmen izleriyle SFT, ardından on-policy DPO~\cite{rafailov2023dpo}. Amaç, base çalışamada gözüken bütçe performansın bütçe içerisinde yer alması doğru sonuçları artırdığı için burada DPO seçilmesi ütçe içinde biten ve doğru cevaba ulaşan düşünme üretmesidir.
+  \item \textbf{Çıktıları birleştirmek:} Farklı eğitim aşamalarındaki üç modelin (base, SFT, DPO) birden çok düşünme izini, her izin güvenilirliğini tahmin eden bir öğrenici (XGBoost~\cite{chen2016xgboost}) ile ağırlıklı olarak oylamak.
+\end{enumerate}
+
+Literatürü incelediğimde ensemly yöntemlerinin üç kategoriye ayrıldığı gözlenmektedir. Bunlar çıkarım öncesi, çıkarım sırasında ve çıkarım sonrası olarak sınıflandırılmaktadır~\cite{chen2025llmensemble}. Bu yapılan çalışma çıkarım sonrası grubuna girmektedir. Yapılan çalışma self-consistency'nin~\cite{wang2023selfconsistency} güven ağırlıklı bir uzantısıdır. Ağırlıklar, akıl yürütme aşamasında izlerin token düzeyinde yer alan olasılık yörüngelerinden öğrenilmektedir.
+
+% ---------------------------------------------------------------------
+\section{Veri ve Deney Düzeni}
+
+\subsection{Soru kümeleri}
+Kümeler yıl bazlı ayrılmıştır; doğal olarak test soruları eğitimde ve model seçiminde hiç kullanılmamıştır (Tablo~\ref{tab:kumeler}).
+
+\begin{table}[t]
+\centering
+\caption{Soru kümeleri ve ders dağılımı}
+\label{tab:kumeler}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Küme & Kaynak & Tr & Sos & Mat & Fen & Top. \\
+\midrule
+Eğitim & ÖSYM 2017--22 + MEBİ 9--15 & 520 & 325 & 519 & 260 & \textbf{1624} \\
+Doğrulama & ÖSYM 2023--24 & 80 & 50 & 80 & 40 & \textbf{250} \\
+Test & ÖSYM 2025--26 & 80 & 50 & 80 & 40 & \textbf{250} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Çalışmanın başında metin tabanlı oluşan veri setlerini de kullanmayı düşünüyordum. Ancak TYT sorularının özellikle matematik ve fen sorularında şekil ağırlıklı olduğunu fark ettim. Türkçe ve sosyal için metin tabanlı kaynaklar buldum ancak bunun da eğitimi daha çok türkçe ve sosyal alanlarında öğrenmeye daha baskın yapıp diğer alanlarda öğrenmeyi azaltacağını öngördüğümden ve modelin görsel-dil modeli olduğundan tamamen bir veri seti oluşturdum. Veri setinde yer alan her soru bir görseldir (PNG). 2124 görsel tek tek kırpılıp \texttt{\{yıl\}\_\{ders\}\_\{no\}} biçiminde adlandırılmış ve cevaplar tek bir anahtar dosyasında toplanmıştır. Veri setinde 2019 yılında matematik 7. sorusu iptal edildiği için çıkarılmıştır. Modellere verilen istem şu şekildedir "Soruyu çöz. Son satıra yalnızca `Cevap: X' yaz (X $\in$ A--E)."       
+
+\subsection{Üretilen veri kümeleri}
+Çalışma boyunca üretilen veri kümeleri Tablo~\ref{tab:uretilen}'de özetlenmiştir.
+
+\begin{table*}[t]
+\centering
+\caption{Üretilen veri kümeleri ve istatistikleri}
+\label{tab:uretilen}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Veri kümesi & Nasıl üretildi & Boyut & İçerik / dağılım \\
+\midrule
+Gemini kısa çözümler & Gemini (agy CLI), kısa açıklama & 1610 çözüm & \%99,1 doğru \\
+Gemini uzun çözümler & Gemini, uzun Türkçe ``iç ses'' & 1606 çözüm & \%98,9 doğru, $\sim$330 kelime \\
+Base eğitim örneklemesi & Base model, eğitim sorusu başına 4 deneme & 6496 iz & \%18 tamamlanmış, \%82 kesik \\
+Qwen4 öğretmen çözümleri & Qwen4-35B-A3B, effort low + yanlışlara high & 1624 + 199 çözüm & \%87,8 doğru; medyan 714 token \\
+\textbf{Qwen4 SFT verisi} & Doğru, tamamlanmış, $\le$2000 token izler & \textbf{1320 örnek} & mat 410, tr 397, sos 289, fen 224 \\
+DPO örneklemesi & Qwen4-SFT, zor 846 soru $\times$ 4 deneme & 3384 iz & \%55 doğru, \%32 kesik \\
+\textbf{DPO tercih çiftleri} & Aynı sorunun doğru izi ve yanlış izi & \textbf{445 çift} & tr 156, mat 142, sos 88, fen 59 \\
+Topluluk verisi & 3 model $\times$ 4 iz, token logprob'larıyla & 3000 + 3000 iz & doğrulama + test, soru başına 12 iz \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Değerlendirme ayarları}
+\begin{itemize}
+  \item \textbf{Çıkarım:} vLLM~\cite{kwon2023vllm}, düşünme modu açık, bütçe 2048 token, $T=1{,}0$, top\_p 0,95, top\_k 20, presence penalty 1,5.
+  \item \textbf{Bütçe zorlaması:} Düşünme 2048 token'da bitmezse sonuna \texttt{</think> Cevap:} eklenir ve A--E harflerinin olasılıkları okunur; böylece her iz bir cevap verir.
+  \item \textbf{$n=4$:} Her soru 4 kez çözülmüştür. Aynı ayarlarla tek bir koşu $\pm$3 puan oynayabildiği için (test: \%62,4 ve \%58,8) tek örnek doğruluğu 4 denemenin ortalaması olarak raporlanmıştır.
+  \item \textbf{Kayıt:} Her token için seçilen token'ın ve en olası 10 token'ın logprob'u saklanmıştır.
+  \item \textbf{Donanım:} Eğitim ve değerlendirme Google Colab L4 (22,5 GB); öğretmen üretimi yerel RTX 5080 dizüstü bilgisayar.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\section{Temel Model ve Düşünme Bütçesi Darboğazı}
+
+Eğitimsiz Qwen3.5-4B testte \%63,0 doğrudur; asıl sorun bilgi eksikliği değil, düşünmenin 2048 token'lık bütçeye sığmamasıdır (Tablo~\ref{tab:base}). Test ders kırılımı: fen 81,9, matematik 42,5, sosyal 80,5, Türkçe 63,1.
+
+\begin{table}[t]
+\centering
+\caption{Base modelin sonuçları}
+\label{tab:base}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Ölçüm & Doğrulama & Test \\
+\midrule
+Tek örnek ($n=4$ ortalaması) & 62,7 & 63,0 \\
+Çoğunluk oyu ($n=4$) & 66,0 & 64,0 \\
+Oracle (4 denemeden biri doğru) & 78,0 & 77,6 \\
+Bütçede kesilen iz oranı & \%85 & \%85 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Darboğazı ölçmek için base model 1624 eğitim sorusunun her birini 4 kez çözmüştür (6496 iz). Base modelde soruları cevaplarken gözlemlenen verilen bütçeyi içinde kalan cevapların \%18) \%96,8 doğrudur. Öte yandan bütçe içerisinde kalmayan ve cevaba zorlanan 5354 iz (\%82) yalnızca \%57,3 doğrudur. Soru başıma 4 deneme sırasında doğru oranları şu şekildedir; 0/4 $\rightarrow$ 341 soru, 1--3/4 $\rightarrow$ 505 soru, 4/4 $\rightarrow$ 778 soru. Ayrıca matematikte 519 sorunun 182'si hiç çözülememiştir.
+
+Bu bulgulara dayanarak 3 karar çıkarılmıştır:
+\begin{enumerate}
+  \item \textbf{Eğitimin hedefi:} Modele bütçe içinde biten, kısa ve odaklı düşünmeyi öğretmek (Bölüm~\ref{sec:egitim}).
+  \item \textbf{RFT yapılmadı:} Tamamlanmış doğru iz yalnızca 485 soruda vardır ve bunlar çoğunlukla kolay sorulardır. Kesik ``doğru'' izlerin önemli kısmı şans eseri doğrudur (zorlamalı doğruluk \%57); bu izlerle eğitmek bitmeyen düşünmeyi pekiştirirdi.
+  \item \textbf{Topluluk için sinyal:} ``İz tamamlandı mı?'' bilgisi bir izin doğruluğunun en güçlü göstergelerinden biridir ve topluluk özniteliklerine eklenmiştir.
+\end{enumerate}
+
+\subsection{Bütçeyi artırmak çözüm değil}
+
+Bütçenin dar olmasından çözümlerin oranın düşük olduğu kanısına varıldı. Ardından bütçe 4096 token'a çıkarıldığında modelin 4096 bütçe içerisinde de düşünmesini çoğunu bitirmediğinin farkına varılmıştır. Düşünceyi bitiren kısım \%84'ten \%64'e düşmüştür. Doğruluk farkının anlamlı olmadığı anlaşılmıştır: 9 soru doğruya, 7 soru yanlışa dönmüştür (McNemar $p\approx0{,}8$); ders bazında da yön tutarsızdır. Üretilen token sayısı, dolayısıyla çıkarım yükü $\sim$1,8 kat artmıştır. Sorunun bütçeden ziyade düşünmeden kaynaklandığı anlaşılmıştır. Bundan dolayı bütçe 2048 olarak tutulup eğitimde hedeflenen bu bütçede başarımda artış olmuştur.
+
+\begin{table}[t]
+\centering
+\caption{Bütçe karşılaştırması (base, TYT 2024, 125 soru, tek koşu)}
+\label{tab:butce}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Bütçe & Doğr. & Kesilme & Token & Fen & Mat & Sos & Tr \\
+\midrule
+2048 & 64,8 & \%84 & 1947 & 80,0 & 52,5 & 84,0 & 57,5 \\
+4096 & 66,4 & \%64 & 3463 & 90,0 & 60,0 & 76,0 & 55,0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Eğitim Yöntemleri}\label{sec:egitim}
+
+SFT testte \%63,0'ı \%67,0'a; üzerine yapılan DPO \%69,9'a çıkarmıştır. Öğretmen model olarak Gemini kullanılarak denemeler yapılmıştır. Gemini neredeyse bütün soruları doğru bildiği halde eğitim denemelerde başarısız sonuçlar elde edilmiştir. Buradan yapılan çıkarım öğretmen seçimindeki asıl ölçütün doğruluk değil öğrenilebilirlik olduğunu göstermiştir.
+
+\subsection{Ortak LoRA ayarları}
+Tüm SFT koşuları aynı hiperparametrelerle yapılmıştır, denemeler arasındaki tek fark öğretmen verisidir. LoRA~\cite{hu2022lora} $r=16$, $\alpha=32$, dropout 0,05; dil modelinin dikkat, Gated DeltaNet ve MLP katmanları hedeflenmiş, görsel kodlayıcı dondurulmuştur (eğitilen parametre $\sim$30,5\,M, \%0,67). bf16, batch 1 $\times$ gradyan biriktirme 8, kosinüs öğrenme oranı, 12 adım ısınma kullanılmıştır. Hedef metin \texttt{\{düşünme\}</think> Cevap: X} biçimindedir; kayıp yalnızca model çıktısında hesaplanır. Eğitim sonrası LoRA ağırlıkları modele birleştirilip vLLM ile değerlendirilmiştir.
+
+\subsection{Gemini öğretmenli SFT (başarısız)}
+
+\begin{table}[t]
+\centering
+\caption{Gemini öğretmenli SFT denemeleri (doğrulama)}
+\label{tab:gemini}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Deneme & Doğr. & Kesilme & Ort. token \\
+\midrule
+Base & 62,7 & \%85 & $\sim$1940 \\
+SFT1: kısa açıklama (1610) & 38,8 & \%0 & 189 \\
+SFT2: uzun Türkçe ``iç ses'' (1606) & 46,4 & \%9 & 995 \\
+SFT2, $T=0{,}6$, presence 0 & 52,4 & \%12 & 987 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tablo~\ref{tab:gemini}'deki iki deneme de base'in altında kalmıştır. \textbf{SFT1 düşünmeyi öldürmüştür:} model ortalama 189 token'da cevap verip öğretmenin sonuç cümlelerini taklit etmektedir. \textbf{SFT2 dil kayması yaşamıştır:} base İngilizce düşünürken (iz başına $\sim$114 İngilizce kelime) SFT2 tamamen Türkçe düşünmekte ve matematiği \%23,8'e düşmektedir. Gemini'nin metni, cevabı zaten bilen birinin \emph{sonradan yazılmış} açıklamasıdır; öğrenci biçimi öğrenmiş, hesabı öğrenememiştir.
+
+\subsection{Qwen4 öğretmenli SFT}
+Öğretmen olarak aynı aileden Qwen4-35B-A3B (MoE) yerel bir RTX 5080 üzerinde, reasoning effort ``low'', $T=0{,}6$ ve İngilizce düşünme talimatıyla çalıştırılmıştır. 1624 soru $\sim$92 1425'i doğrudur (\%87,8; Türkçe 81,0, matematik 91,3, fen 93,5, sosyal 88,3); medyan düşünme 714 token'dır. Yanlış 199 soru effort ``high'' ile yeniden çözülmüş, 92'si doğrudur (medyan 3288 token).
+
+Eğitim verisi: doğru, tamamlanmış ve düşünmesi $\le$2000 token olan izler; ``reason in English'' gibi meta cümleler temizlenmiştir (1278 + 42 = 1320 örnek). Eğitim lr $5\times10^{-5}$, 2 epoch, 310 adım ve 62 dakika (L4) sürmüştür. Doğrulama kaybı 0,574'ten 0,546'ya inmiştir (SFT2'de 0,705). Sonuçlar Tablo~\ref{tab:sftdpo}'dadır: kazancın neredeyse tamamı matematikten gelir (42,5 $\rightarrow$ 55,3), çünkü model artık düşünmesini çoğunlukla bitirmektedir (kesilme \%85 $\rightarrow$ \%26). Türkçe değişmemiştir (63,1); öğretmenin kendisi de en çok Türkçe'de zorlanmaktadır.
+
+\begin{table}[t]
+\centering
+\caption{SFT ve DPO sonuçları ($n=4$ ortalaması)}
+\label{tab:sftdpo}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Ölçüm & Base & Qwen4-SFT & DPO \\
+\midrule
+Doğrulama & 62,7 & 69,9 & 72,1 \\
+Test & 63,0 & 67,0 & 69,9 \\
+Test kesilme oranı & \%85 & \%26 & \%27 \\
+Test ortalama token & $\sim$1940 & 1168 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{On-policy DPO}
+\textbf{Soru havuzu:} Base'in 4 denemenin 4'ünde de çözemediği 846 eğitim sorusu (kolay sorularda doğru/yanlış çifti çıkamayacağından bu şekilde seçilmiştir). \textbf{Örnekleme:} Qwen4-SFT bu soruların her birini 4 kez çözmüştür (\%55 doğru, \%32 kesik). \textbf{Çift:} Aynı sorunun tamamlanmış doğru izi (tercih edilen) ve yanlış izi (reddedilen); soru başına en fazla 2 çift. Kesik yanlış izin sonuna kendi yanlış cevabı eklenmiştir. Sonuç 445 çifttir; reddedilenlerin \%43'ü kesik izdir. Böylece model, uzayıp bütçeyi aşan düşünmeden de uzaklaştırılması hedeflenmektedir.
+
+Politika, Qwen4-SFT üzerine yeni bir LoRA'dır ($r=16$); referans, adaptörü kapalı Qwen4-SFT'dir. $\beta=0{,}1$, lr $2\times10^{-5}$. Bellek için iki dizinin hesap grafiği aynı anda tutulmamıştır: önce gradyansız bir geçişle kat sayı $g=\beta\,\sigma(-z)$ hesaplanmış, ardından her dizi için ayrı geri yayılım yapılmıştır. Burada
+\begin{equation}
+\begin{split}
+z=\beta\Big[&\big(\log\pi_\theta(y_w)-\log\pi_{\text{ref}}(y_w)\big)\\
+&-\big(\log\pi_\theta(y_l)-\log\pi_{\text{ref}}(y_l)\big)\Big]
+\end{split}
+\end{equation}
+olup bu yöntem DPO gradyanının birebir aynısıdır. Ayrılmış 40 çiftte kayıp 50. adımda en düşüktür (0,746; 25. adımda 0,850, 100. adımda 0,831). 2. epoch'ta eğitim kaybı 0,58'den 0,10'a inmiş, yani model çiftleri ezberlemiştir; 50. adım (1. epoch sonu) seçilmiştir. DPO'nun en büyük kazancı SFT'nin iyileştiremediği Türkçe (+4,1) ve sosyaldedir (+3,0).
+
+% ---------------------------------------------------------------------
+\section{Topluluk Yöntemi}
+
+Elimizde bulunan base, sft ve sft + dpo modellerinin 12 izini her izin doğru olma olasılığyla ağırlıklandırarak topluluk oylar (Şekil~\ref{fig:akis}). Buradan elde edilen olasılık, izin token düzeyindeki olasılık profilinden öğrenen bir XGBoost tahmin eder.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  kutu/.style={draw=black!45, rounded corners=3pt, align=center, minimum height=11mm, inner sep=4pt, line width=0.5pt},
+  vurgu/.style={kutu, draw=blue!70!black, fill=blue!8, line width=1pt},
+  ok/.style={-{Stealth[length=2mm]}, draw=black!55, line width=0.5pt},
+  node distance=6mm and 9mm]
+  \node[kutu, text width=38mm] (base) {\textbf{Base}\\{\footnotesize Qwen3.5-4B, eğitimsiz}};
+  \node[kutu, text width=38mm, right=14mm of base] (sft) {\textbf{Qwen4-SFT}\\{\footnotesize LoRA, 1320 öğretmen izi}};
+  \node[kutu, text width=38mm, right=14mm of sft] (dpo) {\textbf{DPO}\\{\footnotesize on-policy, 445 tercih çifti}};
+  \draw[ok] (base) -- (sft); \draw[ok] (sft) -- (dpo);
+  \node[kutu, below=9mm of sft, text width=150mm] (izler) {\textbf{Soru başına 12 düşünme izi} \quad {\footnotesize her token için seçilen ve en olası 10 token'ın logprob'u (yörünge)}};
+  \foreach \m in {base,sft,dpo} {\draw[ok] (\m.south) -- node[right,font=\footnotesize]{4 iz} (\m.south |- izler.north);}
+  \node[kutu, below=9mm of izler.south west, anchor=north west, text width=33mm] (oz) {\textbf{Öznitelikler}\\{\footnotesize iz başına 29: yörünge 19, cevap 3, ders 4, üye 3}};
+  \node[kutu, right=7mm of oz, text width=33mm] (xg) {\textbf{XGBoost}\\{\footnotesize P(iz doğru); doğrulamada GroupKFold, testte tek uygulama}};
+  \node[kutu, right=7mm of xg, text width=33mm] (oy) {\textbf{Ağırlıklı oy}\\{\footnotesize cevap puanı = izlerin $\sum$ P(doğru)}};
+  \node[vurgu, right=7mm of oy, text width=30mm] (cev) {\textbf{Nihai cevap}\\{\footnotesize test \%80,4 (DPO çoğunluk \%72,4)}};
+  \draw[ok] (izler.south -| oz.north) -- (oz.north);
+  \draw[ok] (oz) -- (xg); \draw[ok] (xg) -- (oy); \draw[ok] (oy) -- (cev);
+\end{tikzpicture}
+\caption{Topluluk akışı: eğitim zincirinin her aşaması topluluğa bir üye verir; tüm izler aynı öznitelik ve puanlama hattından geçer.}
+\label{fig:akis}
+\end{figure*}
+
+\subsection{Üyeler}
+Base (test tek örnek 63,0; en zayıf ama en farklı hata yapısı), Qwen4-SFT (67,0) ve DPO (69,9). Her üye doğrulama ve testteki her soruyu 4 kez çözer. Üyeler aynı modelin farklı eğitim aşamaları olduğu için çeşitlilik hem örnekleme rastgeleliğinden hem de eğitimin değiştirdiği davranıştan gelir.
+
+
+
+\subsection{İz başına öznitelikler}
+
+Öznitelikleri belirlerken bu derse benzer bir ders olan hesaplamalı anlambilim dersinde yaptığım projeden yararlandım. Orada matematik soruları çözülmekte ve performans artımı sağlanmaktaydı. Buradaki görev ise daha farklı olduğu için bire bir öznitelikleri almadım ama öznitelik oluşturmada oradan faydalandığımı belirtmekteyim.
+
+\xgb{} her iz için 29 öznitelik kullanır (Tablo~\ref{tab:oznitelik}). Yörünge öznitelikleri, her token adımındaki en olası 10 token'ın logprob'larından hesaplanan entropiye ($H$; model bir sonraki token için olasılığı ne kadar dağıtıyorsa o kadar yüksek) ve seçilen token'ın logprob'una dayanır; izin tamamı üzerinden, yumuşatma yapılmadan hesaplanır.
+
+\begin{table}[h]
+\centering
+\caption{\xgb{} öznitelikleri (iz başına 29)}
+\label{tab:oznitelik}
+\footnotesize
+\begin{tabular}{@{}p{2.6cm}p{5.6cm}@{}}
+\toprule
+Öznitelik & Anlamı \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Yörünge (19)}} \\
+\texttt{n\_tok} & İz uzunluğu (token) \\
+\texttt{H\_ort, H\_std, H\_max, H\_q90} & Entropinin ortalaması, standart sapması, en yüksek değeri, \%90'lık dilimi \\
+\texttt{H\_ilk, H\_son} & İlk ve son çeyrekteki ortalama entropi \\
+\texttt{H\_son64} & Son 64 token'daki ortalama entropi \\
+\texttt{H\_egim} & Entropinin iz boyunca eğimi \\
+\texttt{donum\_100} & Ortalama + 2$\sigma$'yı aşan entropi sıçramalarının 100 token'a düşen sayısı \\
+\texttt{yuksek\_H} & $H>1{,}5$ olan token oranı \\
+\texttt{cusum\_max, cusum\_yer} & Entropinin ortalamadan kümülatif sapmasının en büyük değeri ve izdeki konumu \\
+\texttt{lp\_ort, lp\_min, lp\_q10} & Seçilen token logprob'larının ortalaması, en küçüğü, \%10'luk dilimi \\
+\texttt{dusuk\_lp} & Olasılığı 0,5'in altında seçilmiş token oranı \\
+\texttt{yansima} & ``wait'', ``hmm'', ``double-check'', ``aslında'' vb. ifadelerin 1000 token'a düşen sayısı \\
+\texttt{tamam} & İz düşünmesini bitirdi mi (1) / kesildi mi (0) \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Cevap (3): ``Cevap:'' adımındaki A--E dağılımı}} \\
+\texttt{p\_max} & Seçilen harfin olasılığı \\
+\texttt{p\_marj} & En olası iki harfin olasılık farkı \\
+\texttt{p\_H} & A--E dağılımının entropisi \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Bağlam (7)}} \\
+\texttt{d\_fen, d\_mat, d\_sos, d\_tr} & İzin dersi (0/1, one-hot) \\
+\texttt{m\_base, m\_sft, m\_dpo} & İzi üreten model (0/1, one-hot) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+XGB-A cevap öznitelikleri olmadan 26 öznitelik kullanır. XGB-C bunlara ek olarak oy paylarını (\texttt{oy\_uye}, \texttt{oy\_tum}: aynı üyenin diğer 3 izi ve diğer 11 izin tamamı içinde aynı cevabı verenlerin oranı) alır.
+
+\subsection{Eğitim ve oylama}
+Burada yer alan etiket, izin cevabının anahtarla aynı olup olmadığıdır. XGBoost parametreleri 300 ağaç, derinlik 3 ve öğrenme oranı 0,05 ile eğitilmiştir. Doğrulama kümesinde soru bazlı GroupKFold(5) kullanılmıştır: aynı sorunun 12 izi hep aynı katmanda kalır ve doğrulama tahminleri katman dışıdır (out-of-fold). Test için model doğrulamanın tamamıyla bir kez eğitilip uygulanmıştır; doğal olarak test etiketleri hiçbir seçimde kullanılmamıştır. Bir cevabın puanı, o cevabı veren izlerin tahmini doğru olma olasılıklarının toplamıdır:
+\begin{equation}
+\hat{a}=\arg\max_{a\in\{A,\dots,E\}}\ \sum_{i:\ a_i=a}\hat{P}(\text{doğru}\mid x_i).
+\end{equation}
+
+Karşılaştırılan topluluklar basitten karmaşığa bir merdiven oluşturur; her basamak bir öncekine tek bir bilgi ekler, böylece kazancın hangi bilgiden geldiği görülebilir (Tablo~\ref{tab:merdiven}). Raporlanan topluluk, doğrulamada en yüksek doğruluğu veren \xgb{}'dir; testte XGB-C biraz daha yüksek çıksa da seçim test sonucuna göre değiştirilmemiştir.
+
+\begin{table}[h]
+\centering
+\caption{Karşılaştırılan topluluklar}
+\label{tab:merdiven}
+\footnotesize
+\begin{tabular}{@{}p{2.3cm}p{3.4cm}p{2.3cm}@{}}
+\toprule
+Yöntem & Bir izin oyu & Eklenen bilgi \\
+\midrule
+Üye başına çoğunluk & 1 (tek modelin 4 izi) & -- \\
+12 izin çoğunluğu & 1 (3 modelin 12 izi) & Üye çeşitliliği \\
+Basit kural & tamamlanmış 2, kesilmiş 1 & İz bitti mi \\
+$p_{\max}$ ağırlıklı & cevap harfinin olasılığı & Cevaptan emin olma \\
+XGB-A & XGBoost'un P(doğru) tahmini & Yörünge + ders + üye \\
+\xgb{} & aynı & + cevap olasılıkları \\
+XGB-C & aynı & + oy payları \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Değerlendirme ölçütleri:
+\begin{itemize}
+  \item \textbf{Doğruluk:} Son cevabın doğru olduğu soruların oranı.
+  \item \textbf{Soru içi AUROC:} Aynı sorunun izleri arasında doğru izlere yanlışlardan daha yüksek güven verilip verilmediği (0,5 rastgele, 1 kusursuz). Oylamayı bu sıralama belirler; soru içinde ölçülür, çünkü sorular arası zorluk farkı tüm izler birlikte değerlendirildiğinde skoru şişirir.
+  \item \textbf{Brier skoru:} Tahmin edilen P(doğru) değerlerinin gerçekleşen oranlara uyumu (kalibrasyon); düşük olan iyidir.
+  \item \textbf{McNemar testi~\cite{mcnemar1947} ve bootstrap güven aralığı:} İki yöntem arasındaki farkın şans eseri olup olmadığı.
+  \item \textbf{Oracle:} 12 izden en az birinin doğru olduğu soruların oranı; hiçbir oylamanın aşamayacağı üst sınır.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\section{Sonuçlar}
+
+\xgb{} testte \%80,4 doğrudur: base tek örneğe göre +17,4, en iyi tek üyenin çoğunluk oyuna göre +8,0 puan (Şekil~\ref{fig:kopru}, Tablo~\ref{tab:ana}).
+
+\begin{figure*}[h]
+\centering
+\includegraphics[width=\textwidth]{figures/kopru.pdf}
+\caption{Test doğruluğunun 63,0'dan 80,4'e çıkışı: 6,9 puan eğitimden, 10,5 puan topluluktan. Yeşil: önceki adıma göre artış; kesikli çizgi: oracle (12 izden biri doğru). Tek örnek değerleri $n=4$ ortalamasıdır.}
+\label{fig:kopru}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Topluluk yöntemlerinin doğruluğu (\%)}
+\label{tab:ana}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Yöntem & Doğrulama & Test \\
+\midrule
+Tek örnek: base / SFT / DPO & 62,7 / 69,9 / 72,1 & 63,0 / 67,0 / 69,9 \\
+Çoğunluk ($n=4$): base / SFT / DPO & 66,0 / 72,0 / 76,8 & 64,0 / 71,2 / 72,4 \\
+Çoğunluk, tüm üyeler (12 iz) & 78,0 & 76,8 \\
+Basit kural: tamamlanmış iz $\times$2 & 80,0 & 79,2 \\
+$p_{\max}$ ağırlıklı oy & 79,6 & 78,0 \\
+XGB-A (yörünge + ders + üye) & 80,4 & 80,4 \\
+\textbf{\xgb{} (+ cevap olas.), seçilen} & \textbf{82,0} & \textbf{80,4} \\
+XGB-C (+ oy payları) & 81,6 & 80,8 \\
+Oracle (12 izden biri doğru) & 94,8 & 96,4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+XGB-C testte biraz daha yüksektir (80,8), ancak seçim doğrulamaya göre yapıldığı için raporlanan sonuç \xgb{}'dir. Doğrulama ve test sonuçlarının yakınlığı (82,0 ve 80,4), topluluk ezberinin sınırlı kaldığını göstermektedir.
+
+\subsection{Anlamlılık}
+\xgb{} ile DPO çoğunluk oyu (ikisi de doğrulamada seçilmiş en iyi yapılar) testte karşılaştırılmıştır. Fark +8,0 puandır, \%95 bootstrap güven aralığı [+3,2, +12,8]. McNemar: \xgb{}'nin doğru, DPO'nun yanlış yaptığı 28 soru; tersi 8 soru; $p=0{,}001$.
+
+\subsection{Güven ölçümleri}
+Tablo~\ref{tab:guven}'de iz bazlı güven ölçümleri verilmiştir. XGBoost, ham cevap olasılığının kalibrasyonunu belirgin biçimde iyileştirir (Brier 0,221 $\rightarrow$ 0,151). Base tek başınayken soru içi AUROC yalnızca 0,56'dır; üç üyeyle 0,63--0,66'ya çıkar, çünkü kesilme azalınca yörüngeler ayırt edici hale gelir. XGB-C'nin AUROC'u yüksektir, çünkü oy payı özniteliği çoğunluk bilgisini doğrudan içerir; buna rağmen doğrulukta \xgb{}'yi geçememiştir.
+
+\begin{table}[ht]
+\centering
+\caption{İz bazlı güven ölçümleri (test)}
+\label{tab:guven}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Güven kaynağı & Soru içi AUROC & Brier \\
+\midrule
+Ham $p_{\max}$ & 0,651 & 0,221 \\
+XGB-A & 0,626 & 0,168 \\
+\xgb{} & 0,661 & 0,151 \\
+XGB-C & 0,771 & 0,107 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Çeşitlilik}
+Üye çoğunluklarının soru bazlı doğruluk korelasyonu: base--SFT 0,57; base--DPO \textbf{0,45}; SFT--DPO 0,58. En zayıf üye olan base, DPO ile en düşük korelasyona sahiptir; topluluğa en çok tamamlayıcı bilgiyi o taşır.
+
+\subsection{Ders kırılımı}
+Şekil~\ref{fig:ders}'te görüldüğü gibi SFT'nin kazancı neredeyse yalnız matematiktedir (+12,8); DPO Türkçe ve sosyali toparlar; topluluk dört derste de en iyi tek modelin üstüne çıkar. Topluluk ile DPO çoğunluk oyu karşılaştırıldığında: fen 95,0 / 85,0, matematik 71,2 / 63,8, sosyal 92,0 / 76,0, Türkçe 75,0 / 72,5. Ders bazında soru sayıları küçük olduğu için (fen 40 soru: 1 soru = 2,5 puan) bu farklar tek tek anlamlılık taşımaz; tutarlı yönü önemlidir.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figures/ders.pdf}
+\caption{Test doğruluğunun ders kırılımı. Modeller tek örnek ($n=4$ ortalaması); soru sayıları: fen 40, matematik 80, sosyal 50, Türkçe 80.}
+\label{fig:ders}
+\end{figure}
+
+\subsection{Kazanç nereden geliyor}
+Şekil~\ref{fig:anlasma}, test sorularını 12 izin en sık cevabı paylaşma oranına göre gruplar. Oy birliği olan ve güçlü çoğunluğun bulunduğu sorularda (\%52) XGBoost çoğunluk oyuyla aynı cevabı verir. Kazancın tamamı, izlerin en fazla \%75'inin aynı cevapta buluştuğu sorulardan (\%48) gelir: burada ``kaç iz bu cevabı verdi'' yerine ``hangi iz güvenilir'' sorusu belirleyicidir.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figures/anlasma.pdf}
+\caption{Anlaşma dilimine göre doğruluk (test). Kazanç, oyların bölündüğü sorulardan gelmektedir: $\le$\%50 anlaşmada 55,2 $\rightarrow$ 65,5.}
+\label{fig:anlasma}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\section{Yörünge Öznitelikleri Ablasyonu}
+
+GSM8K-TR üzerinde daha önce yapılmış bir çalışmada düşünme yörüngesinden 99 öznitelik (top-10, top-1, top-1/top-2 farkı ve entropi serilerinden düzey, eğim, düşüş, dönüm noktası vb.) çıkarılmış ve en iyi 10'u seçilmişti. Bu özniteliklerin TYT'ye aktarılıp aktarılmadığı aynı protokolle ölçülmüştür (Tablo~\ref{tab:ablasyon}).
+
+\begin{table}[h]
+\centering
+\caption{99 öznitelik ablasyonu (oylama doğruluğu, \%)}
+\label{tab:ablasyon}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Ayar & Öznitelikler & Doğr. & Test \\
+\midrule
+E0 & Yalnız bağlam & 81,2 & 80,0 \\
+E1 & Önceki çalışmanın 10 özniteliği & 79,6 & 78,8 \\
+E2 & 99 özniteliğin tamamı & 78,8 & 77,2 \\
+E3 & Önceki 10 + bağlam & 80,8 & 80,4 \\
+E4 & 99 + bağlam & 80,4 & 80,8 \\
+E5 & Bu veride seçilen 10 + bağlam & 80,4 & 80,8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Aktarılanlar:} ``Son dönüm noktasının konumu'' ailesi; \texttt{t1\_son\_donum\_pos} bu veride 99 öznitelik arasında 3. sıradadır. Tek başına en güçlü öznitelikler türev uç değerleridir (soru içi AUROC $\sim$0,67). \textbf{Aktarılmayanlar:} Uzunlukla büyüyen kümülatif düşüşler (sıra 60--70) ve \texttt{ent\_final} (sıra 79). TYT izlerinin çoğu bütçede kesildiği için ``son token'' ve ``toplam'' ölçüleri, GSM8K'deki gibi doğal bir bitişi temsil etmez. \textbf{Neden eklemek fayda etmiyor:} Bağlam öznitelikleri (özellikle ``tamamlandı mı'' ve $p_{\max}$) yörüngenin taşıdığı bilginin büyük kısmını zaten içerir; 250 doğrulama sorusunda 99 öznitelik ezber riskini artırır (E2 $<$ E1). E0--E5 arasındaki farklar ($\pm$1,6 puan = $\pm$4 soru) anlamlı değildir.
+
+% ---------------------------------------------------------------------
+\section{Tartışma}
+
+\textbf{Bütçe darboğazı en büyük tek kaldıraçtır.} Base model düşünmesini bitirdiğinde \%97 doğrudur. SFT'nin kazancı da bilgi aktarımından çok düşünmeyi kısaltmaktan gelmiştir: kesilme \%85'ten \%26'ya inmiş, matematik 42,5'ten 55,3'e çıkmıştır. Buna karşılık bütçeyi iki katına çıkarmak kesilmeyi yalnızca \%84'ten \%64'e indirmiş ve doğruluğu anlamlı biçimde değiştirmemiştir. Küçük modellere akıl yürütme aktarırken düşünme uzunluğu başlı başına bir hedeftir.
+
+\textbf{Öğretmen seçiminde doğruluktan önemli olan öğrenilebilirliktir.} Gemini \%99 doğru ama Türkçe ve ``sonradan yazılmış'' açıklamalar vermiş, SFT çökmüştür. Qwen4 \%88 doğru ama aynı aileden, İngilizce ve gerçek düşünme sürecini (deneme, hata yakalama, kontrol) içeren izler vermiş, SFT başarılı olmuştur.
+
+\textbf{Küçük, on-policy DPO bile işe yarar.} 445 çift ve 1 epoch testte +2,9 puan vermiş, SFT'nin dokunamadığı Türkçe ve sosyali toparlamıştır. Reddedilen izlerin \%43'ünün kesik olması, DPO'nun ``bitmeyen düşünmeyi'' de cezalandırdığı anlamına gelir. 2. epoch'ta ezber başlamıştır; küçük veride checkpoint seçimi belirleyicidir.
+
+\textbf{Topluluğun kazancı anlaşmazlıklardan gelir.} Oy birliği olan sorularda doğruluk zaten \%98,6'dır. Oyların bölündüğü sorularda XGBoost çoğunluk oyunu 55,2'den 65,5'e çıkarır.
+
+\textbf{Zayıf ama farklı üye değerlidir.} Base en zayıf üyedir ama DPO ile en düşük hata korelasyonuna (0,45) sahiptir; bu, kazancın üyelerin tek tek gücünden çok hatalarının bağımsızlığından geldiğini söyleyen topluluk önermesiyle uyumludur.
+
+\textbf{Basit kurallar şaşırtıcı derecede güçlüdür.} ``Tamamlanmış izi iki kez say'' kuralı tek başına 79,2 verir; XGBoost bunun üstüne 1,2 puan ekler.
+
+\textbf{Değerlendirme gürültüsü yüksektir.} Tek koşu $\pm$3 puan oynar; ders bazında 40--80 soru vardır. $n=4$ ortalaması, doğrulamada seçim ve eşleşmiş anlamlılık testleri olmadan bu çalışmadaki farkların çoğu yorumlanamazdı.
+
+% ---------------------------------------------------------------------
+\section{Sınırlılıklar ve İleri Çalışma}
+
+En önemli sınır istatistiksel güçtür: testte 250 soru vardır (1 puan = 2,5 soru). Diğer sınırlılıklar: XGBoost yalnızca 250 doğrulama sorusuyla (3000 iz) eğitilmiştir; DPO verisi küçüktür (445 çift, 40 ayrılmış çift) ve aynı sorunun iki çifti hem eğitime hem ayrılmış kümeye düşebilmiştir; hiç çözülemeyen sorulara DPO çift üretemez (oracle \%96,4, topluluk \%80,4); daha büyük bütçe yalnız 2024'te tek koşuyla denenmiştir; öğretmen Türkçe'de zayıftır (\%81); görseller ekran görüntüsüdür ve öğretmenlerin sürekli yanıldığı 11 soru anahtar ya da görsel hatası adayıdır; sonuçlar 4B ölçeği içindir.
+
+İleri çalışma olarak: tüm doğru $\times$ yanlış kombinasyonlarıyla ve soru bazında ayrılmış kümeyle DPO v2 önerilmektedir.
+
+% ---------------------------------------------------------------------
+\section{Sonuç}
+
+Qwen3.5-4B'nin TYT 2025--2026 doğruluğu \%63,0'dan \%80,4'e çıkmıştır. Eğitim (SFT + DPO) modeli 6,9 puan iyileştirmiş, yörünge tabanlı topluluk bunun üzerine 10,5 puan eklemiştir. Çalışmanın üç temel dersi şunlardır: (i) küçük bir düşünen modelde darboğaz çoğu zaman bilgi değil düşünme bütçesidir; (ii) damıtmada öğretmenin doğruluğundan çok izlerinin öğrenci için öğrenilebilir olması belirleyicidir; (iii) topluluk kazancı üyelerin hatalarının farklılığından ve anlaşmazlık anlarında doğru izi seçebilmekten gelir; ``iz tamamlandı mı'' gibi basit sinyaller kazancın büyük kısmını tek başına taşır.
+
+
+% ---------------------------------------------------------------------
+\begin{thebibliography}{00}
+\bibitem{chen2025llmensemble} Z. Chen \emph{et al.}, ``Harnessing multiple large language models: A survey on LLM ensemble,'' arXiv:2502.18036, 2025.
+\bibitem{wang2023selfconsistency} X. Wang \emph{et al.}, ``Self-consistency improves chain of thought reasoning in language models,'' in \emph{Proc. ICLR}, 2023.
+\bibitem{rafailov2023dpo} R. Rafailov \emph{et al.}, ``Direct preference optimization: Your language model is secretly a reward model,'' in \emph{Proc. NeurIPS}, 2023.
+\bibitem{hu2022lora} E. J. Hu \emph{et al.}, ``LoRA: Low-rank adaptation of large language models,'' in \emph{Proc. ICLR}, 2022.
+\bibitem{chen2016xgboost} T. Chen and C. Guestrin, ``XGBoost: A scalable tree boosting system,'' in \emph{Proc. ACM SIGKDD}, 2016, pp. 785--794.
+\bibitem{kwon2023vllm} W. Kwon \emph{et al.}, ``Efficient memory management for large language model serving with PagedAttention,'' in \emph{Proc. ACM SOSP}, 2023.
+\bibitem{mcnemar1947} Q. McNemar, ``Note on the sampling error of the difference between correlated proportions or percentages,'' \emph{Psychometrika}, vol. 12, no. 2, pp. 153--157, 1947.
+\bibitem{wortsman2022wiseft} M. Wortsman \emph{et al.}, ``Robust fine-tuning of zero-shot models,'' in \emph{Proc. IEEE/CVF CVPR}, 2022.
+\bibitem{fu2025deepconf} Y. Fu \emph{et al.}, ``Deep think with confidence,'' arXiv:2508.15260, 2025.
+\end{thebibliography}
+
+\end{document}

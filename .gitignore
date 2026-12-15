@@ -1,0 +1,35 @@
+# Sınav soruları ve kitapçıklar (telif) — repoya eklenmez
+*.png
+!figures/*.png
+*.pdf
+!rapor/rapor.pdf
+!rapor/latex/figures/*.pdf
+*.xlsx
+tyt soruları/
+tyt_sorulari/
+
+# Model ağırlıkları, adaptörler, büyük çıktılar
+*.safetensors
+*.bin
+*.pt
+*_lora/
+ciktilar/
+sft_veri/
+*.pkl
+*.jsonl
+*.csv
+
+# Ortam ve gizli bilgiler
+.env
+*.key
+.ipynb_checkpoints/
+__pycache__/
+.DS_Store
+
+# LaTeX ara dosyaları
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
